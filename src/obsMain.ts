@@ -537,7 +537,12 @@ function applyState(): void {
   const obsBreedChanged = prevObsId !== null && prevObsId !== nextObsId;
   const allowObsHandover = currentSettings.laoWuHandover !== false && !privacyActive;
 
-  engine.setCatAppearance(nextObsId, activeCat);
+  if (allowObsHandover && mode === '2d' && obsBreedChanged && activeCat) {
+    engine.transitionToSkin(activeCat, prevObsSkin ?? undefined);
+  } else {
+    engine.setCatAppearance(nextObsId, activeCat);
+    if (!allowObsHandover || mode !== '2d') engine.cancelHandover();
+  }
   if (!allowObsHandover || mode !== '3d' || nextObsId === 'dafeiyu' || webglBlocked) {
     engine3d?.cancelHandover();
   } else if (

@@ -2242,7 +2242,12 @@ function syncMenuUI(): void {
     !draggingNow &&
     !peekingNow;
 
-  engine?.setCatAppearance(nextCatId, activeCat);
+  if (allowHandover && !wants3DNow() && breedChanged && engine && activeCat) {
+    engine.transitionToSkin(activeCat, prevCatSkin ?? undefined);
+  } else {
+    engine?.setCatAppearance(nextCatId, activeCat);
+    if (!allowHandover || wants3DNow()) engine?.cancelHandover();
+  }
   if (!allowHandover || !wants3DNow()) {
     engine3d?.cancelHandover();
   } else if (
