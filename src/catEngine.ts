@@ -1,3 +1,4 @@
+import { Handover2D, canHandover2D } from './handover2d';
 import {
   KEYBOARD_LAYOUTS,
   getKeyboardLayout,
@@ -317,6 +318,36 @@ export class KuroCatEngine {
   private lastTime = 0;
   private elapsed = 0;
 
+  private readonly handover2d = new Handover2D<{
+    id: string; breed: CatBreed; customSkin: ResolvedSkin | null;
+  }>();
+
+  public isHandoverActive(): boolean { return this.handover2d.active; }
+
+  public cancelHandover(): void { this.handover2d.cancel(); }
+
+  private handoverInterrupted(): boolean {
+    return this.privacyMode || this.treatActive || Boolean(this.fishing2dHook) ||
+      this.isDragging || this.scruffAmount > 0.25 || this.tailPickerActive ||
+      this.peekEdge !== 'none' || this.peekPreviewEdge !== 'none';
+  }
+
+  public transitionToSkin(next: CatSkinConfig, previous?: CatSkinConfig): void {
+    const now = performance.now();
+    const from = this.handover2d.resident(now) ?? (previous
+      ? { id: previous.id, ...this.resolveAppearance(previous.id, previous) }
+      : { id: this.customSkin?.id ?? this.catBreed, breed: this.catBreed, customSkin: this.customSkin });
+    const to = { id: next.id, ...this.resolveAppearance(next.id, next) };
+    this.setCatAppearance(next.id, next);
+    if (!canHandover2D(from.id, to.id, this.handoverInterrupted())) {
+      this.cancelHandover();
+      return;
+    }
+    this.handover2d.start(from, to, now);
+    this.wakeCat(now, 'gentle');
+    this.wakeAction(now);
+  }
+
   public showKeyBubbles = true;
   public privacyMode = false;
   public onAfterRender: (() => void) | null = null;
@@ -461,6 +492,7 @@ export class KuroCatEngine {
   public setPrivacyMode(active: boolean): void {
     this.wakeAction();
     this.privacyMode = active;
+    if (active) this.cancelHandover();
     this.dafeiyu.onPrivacyModeChanged(active);
     if (active) {
       this.dizzyUntil = -10000;
@@ -2377,6 +2409,7 @@ export class KuroCatEngine {
   }
 
   public stop(): void {
+    this.cancelHandover();
     this.running = false;
     this.hibernated = false;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
@@ -2395,6 +2428,7 @@ export class KuroCatEngine {
     if (this.displaySleeping === next) return;
     this.displaySleeping = next;
     if (next) {
+      this.cancelHandover();
       if (this.rafId !== null) cancelAnimationFrame(this.rafId);
       if (this.idleFrameTimer !== null) window.clearTimeout(this.idleFrameTimer);
       this.rafId = null;
@@ -2511,6 +2545,7 @@ export class KuroCatEngine {
       Math.hypot(this.leftPaw.pos.x - this.leftPaw.target.x, this.leftPaw.pos.y - this.leftPaw.target.y) > 1.5 ||
       Math.hypot(this.rightPaw.pos.x - this.rightPaw.target.x, this.rightPaw.pos.y - this.rightPaw.target.y) > 1.5;
     const hasActiveAction =
+      this.handover2d.active ||
       now - this.lastActionAt < ACTION_RENDER_AFTER_MS ||
       pawAnimating ||
       this.heldKeys.size > 0 ||
@@ -5457,85 +5492,115 @@ export class KuroCatEngine {
       }
     }
 
-    // Apply Edge-Peek transform to cat + paws + FX so ONLY the cat head & gripping paws peek cleanly from the screen border!
-    ctx.save();
-    if (fishingRc && fishingRc.catShiftY !== 0) {
-      ctx.translate(0, fishingRc.catShiftY);
-    }
-    if (peekP > 0.004 && !fishingRc) {
-      const { tx, ty, rot, pivotX, pivotY } = this.peekTransform;
-      ctx.translate(pivotX + tx, pivotY + ty);
-      ctx.rotate(rot);
-      ctx.translate(-pivotX, -pivotY);
-    }
-
-    // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
-    if (peekP < 0.55) {
+    let outgoingActor = false;
+    const drawActor = () => {
+      // Apply Edge-Peek transform to cat + paws + FX so ONLY the cat head & gripping paws peek cleanly from the screen border!
       ctx.save();
-      if (peekP > 0.02 && !fishingRc) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
-      this.drawTail(ctx);
+      if (fishingRc && fishingRc.catShiftY !== 0) {
+        ctx.translate(0, fishingRc.catShiftY);
+      }
+      if (peekP > 0.004 && !fishingRc) {
+        const { tx, ty, rot, pivotX, pivotY } = this.peekTransform;
+        ctx.translate(pivotX + tx, pivotY + ty);
+        ctx.rotate(rot);
+        ctx.translate(-pivotX, -pivotY);
+      }
+
+      // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
+      if (peekP < 0.55) {
+        ctx.save();
+        if (peekP > 0.02 && !fishingRc) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
+        this.drawTail(ctx);
+        ctx.restore();
+      }
+
+      // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
+      this.drawCatBody(ctx, breath, purrShift);
+
+      // Helper for 2D Cat Collar Name Tag:
+      // Normally drawn AFTER front arms so mouse-reaching/typing shoulder caps never bite into the fish tag;
+      // when paws cover the eyes (privacy mode) or hug a Churu treat stick, keep collar behind paws & treat.
+      const drawCollarNameTag = () => {
+        if (outgoingActor || !this.nameTag2d.isCollarActive()) return;
+        const neckPt = this.spinePoint(0.38, breath);
+        this.nameTag2d.step(this.lastDt, neckPt.x + purrShift, this.scruffSwing, this.scruffAmount);
+        const chub = this.customSkin?.contour.bodyChubbiness ?? 1.0;
+        this.nameTag2d.drawCollarTag(ctx, neckPt.x + purrShift, neckPt.y, 52 * chub, this.headTilt);
+      };
+      const pawsCoverCollar =
+        fishing2dActive ||
+        (this.privacyMode && peekP < 0.25) ||
+        this.leftPaw.mode === 'privacy' ||
+        this.rightPaw.mode === 'privacy' ||
+        this.leftPaw.mode === 'groom' ||
+        this.rightPaw.mode === 'groom' ||
+        this.treatPopScale > 0.01;
+
+      if (pawsCoverCollar) {
+        drawCollarNameTag();
+      }
+
+      if (fishing2dActive && fishingRc && this.fishing2dHook) {
+        this.fishing2dHook.drawHeadOverlay?.(fishingRc);
+        this.fishing2dHook.drawForeground(fishingRc);
+      } else {
+        // Layer 4: True-scale velvety cat paws (tapered idle legs / Plan A gamepad paws / edge-gripping peek paws / poking / grooming / hugging Churu treat / covering eyes in privacy mode!)
+        if (!fishingRc && !this.gamepadActive && this.tabletActive && peekP < 0.78) {
+          this.drawTabletStylus(ctx, peekP);
+        }
+        if (!fishingRc && this.treatPopScale > 0.01 && peekP < 0.35) {
+          this.drawTreatStick2D(ctx);
+        }
+        this.drawPaw(ctx, this.leftPaw, breath);
+        this.drawPaw(ctx, this.rightPaw, breath);
+      }
+
+      if (!pawsCoverCollar) {
+        drawCollarNameTag();
+      }
+
+      // Layer 4.5: Alive cat comic FX (anger 💢 mark, tail-slam starburst & dust puffs, sleepy Zzz, chin hearts, groom sparkles)
+      if (!fishingRc) {
+        if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
+          const headCenter = this.spinePoint(0.24, breath);
+          const crownRelY = this.spinePoint(0.11, breath).y - headCenter.y;
+          const hcx = headCenter.x + purrShift;
+          const hcy = headCenter.y;
+          const cx = hcx - crownRelY * Math.sin(this.headTilt);
+          const cy = hcy + crownRelY * Math.cos(this.headTilt);
+          drawGoldenCrown2D(ctx, cx, cy - 10, this.headTilt, this.elapsed * 2.2, 0.95);
+        }
+        this.drawCatAliveFx(ctx, performance.now(), breath);
+      }
       ctx.restore();
-    }
 
-    // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
-    this.drawCatBody(ctx, breath, purrShift);
-
-    // Helper for 2D Cat Collar Name Tag:
-    // Normally drawn AFTER front arms so mouse-reaching/typing shoulder caps never bite into the fish tag;
-    // when paws cover the eyes (privacy mode) or hug a Churu treat stick, keep collar behind paws & treat.
-    const drawCollarNameTag = () => {
-      if (!this.nameTag2d.isCollarActive()) return;
-      const neckPt = this.spinePoint(0.38, breath);
-      this.nameTag2d.step(this.lastDt, neckPt.x + purrShift, this.scruffSwing, this.scruffAmount);
-      const chub = this.customSkin?.contour.bodyChubbiness ?? 1.0;
-      this.nameTag2d.drawCollarTag(ctx, neckPt.x + purrShift, neckPt.y, 52 * chub, this.headTilt);
     };
-    const pawsCoverCollar =
-      fishing2dActive ||
-      (this.privacyMode && peekP < 0.25) ||
-      this.leftPaw.mode === 'privacy' ||
-      this.rightPaw.mode === 'privacy' ||
-      this.leftPaw.mode === 'groom' ||
-      this.rightPaw.mode === 'groom' ||
-      this.treatPopScale > 0.01;
-
-    if (pawsCoverCollar) {
-      drawCollarNameTag();
-    }
-
-    if (fishing2dActive && fishingRc && this.fishing2dHook) {
-      this.fishing2dHook.drawHeadOverlay?.(fishingRc);
-      this.fishing2dHook.drawForeground(fishingRc);
+    if (this.handoverInterrupted()) this.cancelHandover();
+    const actors = this.handover2d.sample(performance.now(), this.logicalW);
+    if (actors) {
+      const savedBreed = this.catBreed;
+      const savedSkin = this.customSkin;
+      try {
+        for (const actor of actors) {
+          this.catBreed = actor.appearance.breed;
+          this.customSkin = actor.appearance.customSkin;
+          outgoingActor = !actor.incoming;
+          ctx.save();
+          try {
+            ctx.translate(this.catCenterX + actor.offsetX, this.catBaseY + actor.offsetY);
+            ctx.rotate(actor.tilt);
+            ctx.scale(actor.scale, actor.scale);
+            ctx.translate(-this.catCenterX, -this.catBaseY);
+            drawActor();
+          } finally { ctx.restore(); }
+        }
+      } finally {
+        this.catBreed = savedBreed;
+        this.customSkin = savedSkin;
+      }
     } else {
-      // Layer 4: True-scale velvety cat paws (tapered idle legs / Plan A gamepad paws / edge-gripping peek paws / poking / grooming / hugging Churu treat / covering eyes in privacy mode!)
-      if (!fishingRc && !this.gamepadActive && this.tabletActive && peekP < 0.78) {
-        this.drawTabletStylus(ctx, peekP);
-      }
-      if (!fishingRc && this.treatPopScale > 0.01 && peekP < 0.35) {
-        this.drawTreatStick2D(ctx);
-      }
-      this.drawPaw(ctx, this.leftPaw, breath);
-      this.drawPaw(ctx, this.rightPaw, breath);
+      drawActor();
     }
-
-    if (!pawsCoverCollar) {
-      drawCollarNameTag();
-    }
-
-    // Layer 4.5: Alive cat comic FX (anger 💢 mark, tail-slam starburst & dust puffs, sleepy Zzz, chin hearts, groom sparkles)
-    if (!fishingRc) {
-      if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
-        const headCenter = this.spinePoint(0.24, breath);
-        const crownRelY = this.spinePoint(0.11, breath).y - headCenter.y;
-        const hcx = headCenter.x + purrShift;
-        const hcy = headCenter.y;
-        const cx = hcx - crownRelY * Math.sin(this.headTilt);
-        const cy = hcy + crownRelY * Math.cos(this.headTilt);
-        drawGoldenCrown2D(ctx, cx, cy - 10, this.headTilt, this.elapsed * 2.2, 0.95);
-      }
-      this.drawCatAliveFx(ctx, performance.now(), breath);
-    }
-    ctx.restore();
 
     // Layer 4.8: Screen-edge-aligned 2D gripping paws hugging flush around the vertical left/right screen border!
     if (peekP > 0.22 && !fishingRc) {
