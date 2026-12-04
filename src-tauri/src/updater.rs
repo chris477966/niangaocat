@@ -1,11 +1,77 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
 const REPO_API_LATEST: &str = "https://api.github.com/repos/chris477966/niangaocat/releases/latest";
 const REPO_RELEASES_PAGE: &str = "https://github.com/chris477966/niangaocat/releases/latest";
+const FIRST_RUN_MARKER_FILE: &str = ".first-run-pending";
+
+const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 8;
+const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
+const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
+const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
+static PENDING_FIRST_RUN: AtomicBool = AtomicBool::new(false);
+
+fn first_run_marker_path() -> PathBuf {
+    crate::config::app_data_dir().join(FIRST_RUN_MARKER_FILE)
+}
+
+/// Record a one-shot, zero-ID first-run activation flag for brand-new installations.
+/// Existing installations already have `settings.json`, so `is_fresh_install` is false.
+pub fn init_first_run_flag(is_fresh_install: bool) {
+    let marker = first_run_marker_path();
+    if is_fresh_install {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&marker, b"1");
+        PENDING_FIRST_RUN.store(true, Ordering::SeqCst);
+    } else if marker.exists() {
+        PENDING_FIRST_RUN.store(true, Ordering::SeqCst);
+    }
+}
+
+fn has_pending_first_run() -> bool {
+    PENDING_FIRST_RUN.load(Ordering::SeqCst)
+}
+
+fn consume_first_run_flag() {
+    if PENDING_FIRST_RUN.swap(false, Ordering::SeqCst) {
+        let _ = std::fs::remove_file(first_run_marker_path());
+    }
+}
+
+fn user_agent_value() -> String {
+    format!("KuroCat/{} ({})", CURRENT_VERSION, std::env::consts::OS)
+}
+
+fn build_mirror_latest_url(base_url: &str, is_first_run: bool) -> String {
+    if is_first_run {
+        format!("{}?first=1", base_url)
+    } else {
+        base_url.to_string()
+    }
+}
+
+pub fn get_cached_update_info() -> Option<UpdateInfo> {
+    LATEST_UPDATE_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+fn store_cached_update_info(info: &UpdateInfo) {
+    if let Ok(mut guard) = LATEST_UPDATE_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(info.clone());
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +138,11 @@ fn extract_sha256(digest: &Option<String>) -> Option<String> {
 }
 
 fn detect_install_kind() -> &'static str {
-    #[cfg(all(windows, feature = "win7"))]
+    #[cfg(all(windows, feature = "win7", target_arch = "x86"))]
+    {
+        return "windows-win7-x86";
+    }
+    #[cfg(all(windows, feature = "win7", not(target_arch = "x86")))]
     {
         return "windows-win7";
     }
@@ -93,6 +163,15 @@ fn detect_install_kind() -> &'static str {
     }
     #[cfg(target_os = "linux")]
     {
+        if cfg!(target_arch = "loongarch64") {
+            return "linux-loongarch64-deb";
+        }
+        if cfg!(feature = "kylin-v10") {
+            if cfg!(target_arch = "aarch64") {
+                return "linux-kylin-v10-deb-arm64";
+            }
+            return "linux-kylin-v10-deb-amd64";
+        }
         if cfg!(target_arch = "aarch64") {
             return "linux-deb-arm64";
         }
@@ -140,9 +219,21 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
             }),
-        "windows-win7" => assets.iter().find(|a| {
+        "windows-win7" => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.contains("win7") && n.contains("x64") && n.ends_with(".zip")
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("win7") && !n.contains("x86") && n.ends_with(".zip")
+                })
+            }),
+        "windows-win7-x86" => assets.iter().find(|a| {
             let n = a.name.to_ascii_lowercase();
-            n.contains("win7") && n.ends_with(".zip")
+            n.contains("win7") && n.contains("x86") && n.ends_with(".zip")
         }),
         "macos-app" => assets
             .iter()
@@ -152,11 +243,37 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with("-macos-universal.dmg"))
             }),
+        "linux-loongarch64-deb" => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".deb") && n.contains("loongarch64")
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.ends_with(".tar.gz") && n.contains("loongarch64")
+                })
+            }),
+        "linux-kylin-v10-deb-arm64" => assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".deb")
+                && n.contains("kylin-v10")
+                && (n.contains("arm64") || n.contains("aarch64"))
+        }),
+        "linux-kylin-v10-deb-amd64" => assets.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".deb")
+                && n.contains("kylin-v10")
+                && (n.contains("amd64") || n.contains("x86_64"))
+        }),
         "linux-deb-arm64" => assets
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.ends_with(".deb") && (n.contains("arm64") || n.contains("aarch64"))
+                n.ends_with(".deb")
+                    && !n.contains("kylin-v10")
+                    && (n.contains("arm64") || n.contains("aarch64"))
             })
             .or_else(|| {
                 assets.iter().find(|a| {
@@ -168,7 +285,9 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.ends_with(".deb") && (n.contains("amd64") || n.contains("x86_64"))
+                n.ends_with(".deb")
+                    && !n.contains("kylin-v10")
+                    && (n.contains("amd64") || n.contains("x86_64"))
             })
             .or_else(|| {
                 assets.iter().find(|a| {
@@ -568,32 +687,37 @@ mod winhttp_client {
 }
 
 #[cfg(windows)]
-fn fetch_latest_release_json() -> Result<String, String> {
-    let ua = format!("KuroCat/{}", CURRENT_VERSION);
+fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Result<String, String> {
+    let ua = user_agent_value();
     let mut body = Vec::with_capacity(8192);
-    winhttp_client::get_stream(
-        REPO_API_LATEST,
-        &ua,
-        Some("Accept: application/vnd.github+json\r\n"),
-        20_000,
-        |chunk| {
-            if body.len() + chunk.len() > 2 * 1024 * 1024 {
-                return Err("更新接口响应过大".to_string());
-            }
-            body.extend_from_slice(chunk);
-            Ok(())
-        },
-    )?;
+    winhttp_client::get_stream(url, &ua, accept, timeout_ms, |chunk| {
+        if body.len() + chunk.len() > 2 * 1024 * 1024 {
+            return Err("更新接口响应过大".to_string());
+        }
+        body.extend_from_slice(chunk);
+        Ok(())
+    })?;
 
     let text = String::from_utf8_lossy(&body).trim().to_string();
     if text.is_empty() {
-        return Err("GitHub 返回空响应".to_string());
+        return Err("更新接口返回空响应".to_string());
     }
     Ok(text)
 }
 
-#[cfg(not(windows))]
+#[cfg(windows)]
 fn fetch_latest_release_json() -> Result<String, String> {
+    fetch_json_from_url(REPO_API_LATEST, Some("Accept: application/vnd.github+json\r\n"), 20_000)
+}
+
+#[cfg(not(windows))]
+fn fetch_json_from_url(
+    url: &str,
+    accept: &str,
+    connect_secs: &str,
+    max_secs: &str,
+    first_run_hdr: bool,
+) -> Result<String, String> {
     use std::process::Command;
 
     let curl_bin = if cfg!(target_os = "macos") {
@@ -601,26 +725,33 @@ fn fetch_latest_release_json() -> Result<String, String> {
     } else {
         "curl"
     };
-    let output = Command::new(curl_bin)
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "20",
-            "-H",
-            &format!("User-Agent: KuroCat/{}", CURRENT_VERSION),
-            "-H",
-            "Accept: application/vnd.github+json",
-            REPO_API_LATEST,
-        ])
+    let ua_hdr = format!("User-Agent: {}", user_agent_value());
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        connect_secs,
+        "--max-time",
+        max_secs,
+        "-H",
+        &ua_hdr,
+        "-H",
+        accept,
+        "-H",
+        "Cache-Control: no-cache",
+    ]);
+    if first_run_hdr {
+        cmd.args(["-H", "X-KuroCat-First-Run: 1"]);
+    }
+    let output = cmd
+        .arg(url)
         .output()
         .map_err(|e| format!("无法调用 curl 检查更新: {}", e))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            "连接 GitHub 检查更新失败，请检查网络或代理".to_string()
+            "连接更新服务器失败，请检查网络或代理".to_string()
         } else {
             format!("检查更新失败: {}", stderr)
         });
@@ -628,9 +759,14 @@ fn fetch_latest_release_json() -> Result<String, String> {
 
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if text.is_empty() {
-        return Err("GitHub 返回空响应".to_string());
+        return Err("更新接口返回空响应".to_string());
     }
     Ok(text)
+}
+
+#[cfg(not(windows))]
+fn fetch_latest_release_json() -> Result<String, String> {
+    fetch_json_from_url(REPO_API_LATEST, "Accept: application/vnd.github+json", "10", "20", false)
 }
 
 pub fn check_latest_update() -> Result<UpdateInfo, String> {
@@ -647,7 +783,7 @@ pub fn check_latest_update() -> Result<UpdateInfo, String> {
     let install_kind = detect_install_kind();
     let asset = select_asset(&rel.assets, install_kind);
 
-    Ok(UpdateInfo {
+    let info = UpdateInfo {
         current_version: CURRENT_VERSION.to_string(),
         latest_version: latest_clean,
         has_update,
@@ -660,7 +796,9 @@ pub fn check_latest_update() -> Result<UpdateInfo, String> {
         asset_size: asset.and_then(|a| a.size),
         install_kind: install_kind.to_string(),
         notes_summary: summarize_notes(rel.body.as_deref()),
-    })
+    };
+    store_cached_update_info(&info);
+    Ok(info)
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, info: Option<UpdateInfo>) {
@@ -755,11 +893,37 @@ fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Optio
     Ok(())
 }
 
+/// Launches a Windows installer or newly-replaced binary detached from our kill-on-close
+/// Job Object (`CREATE_BREAKAWAY_FROM_JOB`) so it survives when the current KuroCat exits.
+/// Falls back to a normal spawn if an outer parent Job Object forbids breakaway.
 #[cfg(windows)]
-fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String> {
+fn spawn_detached_windows<S: AsRef<std::ffi::OsStr>>(
+    program: &std::path::Path,
+    args: &[S],
+) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    if crate::win_has_kill_on_close_job() {
+        let mut detached = Command::new(program);
+        detached.args(args).creation_flags(CREATE_BREAKAWAY_FROM_JOB);
+        match detached.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut normal = Command::new(program);
+    normal.args(args);
+    normal.spawn()
+}
+
+#[cfg(windows)]
+fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String> {
     if info.install_kind == "windows-win7"
+        || info.install_kind == "windows-win7-x86"
         || info
             .asset_name
             .as_deref()
@@ -810,10 +974,9 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
     let is_setup_installer = asset_name.to_ascii_lowercase().ends_with("-setup.exe");
 
     if is_setup_installer {
-        // Launch Tauri NSIS installer in passive auto-relaunch update mode (/P /R /UPDATE)
-        Command::new(&target_file)
-            .args(["/P", "/R", "/UPDATE"])
-            .spawn()
+        // Launch Tauri NSIS installer in passive auto-relaunch update mode (/P /R /UPDATE),
+        // breaking away from our kill-on-close Job Object so it survives `app.exit(0)`.
+        spawn_detached_windows(&target_file, &["/P", "/R", "/UPDATE"])
             .map_err(|e| format!("启动安装程序失败: {}", e))?;
     } else {
         // Zero-PowerShell portable atomic swap: Windows allows renaming a running .exe in place,
@@ -833,24 +996,26 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
         }
         let _ = std::fs::remove_file(&target_file);
 
-        if let Err(e) = Command::new(&current_exe)
-            .args([
-                "--wait-pid",
-                &pid.to_string(),
-                "--cleanup-old-exe",
-                &old_exe.to_string_lossy(),
-            ])
-            .spawn()
-        {
+        let pid_str = pid.to_string();
+        let old_exe_str = old_exe.to_string_lossy().into_owned();
+        if let Err(e) = spawn_detached_windows(
+            &current_exe,
+            &["--wait-pid", pid_str.as_str(), "--cleanup-old-exe", old_exe_str.as_str()],
+        ) {
             let _ = std::fs::remove_file(&current_exe);
             let _ = std::fs::rename(&old_exe, &current_exe);
             return Err(format!("启动新版本程序失败: {}", e));
         }
     }
 
+    // Immediately pause hooks, close overlays & release the single-instance lock so the
+    // NSIS installer or restarted portable binary never hits a file/mutex race (#73, #74).
+    crate::input_hook::set_hooks_paused(true);
+    crate::shutdown_pet_windows();
+
     let app_clone = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        std::thread::sleep(std::time::Duration::from_millis(80));
         app_clone.exit(0);
     });
 
@@ -994,7 +1159,13 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
          if mv '{src}' '{dst}'; then \
            rm -rf '{dst}.bak' '{tmp}'; \
            /usr/bin/xattr -dr com.apple.quarantine '{dst}' 2>/dev/null || true; \
-           /usr/bin/open -n '{dst}'; \
+           REQ=$(/usr/bin/codesign -d -r- '{dst}' 2>&1 || true); \
+           if printf '%s' \"$REQ\" | /usr/bin/grep -q 'cdhash' && ! printf '%s' \"$REQ\" | /usr/bin/grep -q 'anchor apple'; then \
+             /usr/bin/tccutil reset Accessibility com.kurocat.pet >/dev/null 2>&1 || true; \
+             /usr/bin/tccutil reset ListenEvent com.kurocat.pet >/dev/null 2>&1 || true; \
+             sleep 0.2; \
+           fi; \
+           /usr/bin/open -n '{dst}' --args --wait-pid {pid}; \
          else \
            if [ -d '{dst}.bak' ]; then mv '{dst}.bak' '{dst}'; fi; \
            /usr/bin/open '{url}'; \
@@ -1011,9 +1182,14 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
         .spawn()
         .map_err(|e| format!("启动更新脚本失败: {}", e))?;
 
+    // Immediately pause hooks, close overlays & release the single-instance lock so the
+    // NSIS installer or restarted portable binary never hits a file/mutex race (#73, #74).
+    crate::input_hook::set_hooks_paused(true);
+    crate::shutdown_pet_windows();
+
     let app_clone = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        std::thread::sleep(std::time::Duration::from_millis(80));
         app_clone.exit(0);
     });
 
@@ -1055,13 +1231,57 @@ pub fn perform_update_install(app: &AppHandle, info: UpdateInfo) -> Result<(), S
     }
 }
 
+fn next_background_check_interval_secs(rng: &mut u64) -> u64 {
+    *rng = rng
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let min_secs = BG_UPDATE_BASE_INTERVAL_SECS.saturating_sub(BG_UPDATE_JITTER_SECS);
+    let span = BG_UPDATE_JITTER_SECS.saturating_mul(2).saturating_add(1);
+    min_secs + ((*rng >> 16) % span)
+}
+
+fn should_notify_background_update(last_notified_ver: &mut Option<String>, latest_ver: &str) -> bool {
+    if last_notified_ver.as_deref() == Some(latest_ver) {
+        return false;
+    }
+    *last_notified_ver = Some(latest_ver.to_string());
+    true
+}
+
+/// Sleeps for `target_secs` in short slices while checking wall-clock elapsed time so waking
+/// a laptop after overnight sleep triggers a fresh update check within <= 60s instead of
+/// waiting out the entire pre-sleep remainder.
+fn sleep_interval_with_wake_detect(target_secs: u64) {
+    let start_wall = std::time::SystemTime::now();
+    let mut slept_secs: u64 = 0;
+    while slept_secs < target_secs {
+        let step = (target_secs - slept_secs).min(BG_UPDATE_SLEEP_STEP_SECS).max(1);
+        std::thread::sleep(std::time::Duration::from_secs(step));
+        slept_secs = slept_secs.saturating_add(step);
+        if let Ok(wall_elapsed) = std::time::SystemTime::now().duration_since(start_wall) {
+            if wall_elapsed.as_secs() >= target_secs {
+                break;
+            }
+        }
+    }
+}
+
 pub fn start_background_update_checker(app: AppHandle) {
     std::thread::spawn(move || {
         // Gentle initial delay after launch so startup stays instant & quiet
-        std::thread::sleep(std::time::Duration::from_secs(8));
+        std::thread::sleep(std::time::Duration::from_secs(BG_UPDATE_INITIAL_DELAY_SECS));
+        let mut rng = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            ^ ((std::process::id() as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        let mut last_notified_ver: Option<String> = None;
+
         loop {
             if let Ok(info) = check_latest_update() {
-                if info.has_update {
+                if info.has_update
+                    && should_notify_background_update(&mut last_notified_ver, &info.latest_version)
+                {
                     emit_progress(
                         &app,
                         "available",
@@ -1070,8 +1290,9 @@ pub fn start_background_update_checker(app: AppHandle) {
                     );
                 }
             }
-            // Re-check every 6 hours while running
-            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+            // Re-check every ~30 minutes (27-33 min with jitter) while running, and promptly after sleep wake
+            let wait_secs = next_background_check_interval_secs(&mut rng);
+            sleep_interval_with_wake_detect(wait_secs);
         }
     });
 }
@@ -1097,6 +1318,121 @@ mod tests {
             Some("05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950")
         );
         assert_eq!(extract_sha256(&Some("sha256:short".to_string())), None);
+    }
+
+    #[test]
+    fn qianyi_mirror_latest_json_parses_assets_and_digest() {
+        let sample = r#"{
+            "tag_name": "v9.9.9",
+            "html_url": "https://qianyi.one/kurocat/",
+            "body": "Performance & UX update",
+            "assets": [
+                {
+                    "name": "KuroCat-9.9.9-x64-setup.exe",
+                    "browser_download_url": "https://qianyi.one/kurocat/releases/v9.9.9/KuroCat-9.9.9-x64-setup.exe",
+                    "size": 2250000,
+                    "digest": "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950"
+                },
+                {
+                    "name": "KuroCat-9.9.9-macos-universal.app.tar.gz",
+                    "browser_download_url": "https://qianyi.one/kurocat/releases/v9.9.9/KuroCat-9.9.9-macos-universal.app.tar.gz",
+                    "size": 3100000,
+                    "digest": "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950"
+                }
+            ]
+        }"#;
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse mirror json");
+        assert!(is_newer_version(&rel.tag_name, CURRENT_VERSION));
+        let win_asset = select_asset(&rel.assets, "windows-nsis").expect("select win nsis");
+        assert!(win_asset.browser_download_url.starts_with("https://qianyi.one/"));
+        assert_eq!(
+            extract_sha256(&win_asset.digest).as_deref(),
+            Some("05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950")
+        );
+        let mac_asset = select_asset(&rel.assets, "macos-app").expect("select mac tar.gz");
+        assert!(mac_asset.name.ends_with(".app.tar.gz"));
+    }
+
+    #[test]
+    fn select_asset_distinguishes_linux_standard_and_kylin_v10() {
+        let assets = vec![
+            GhAsset {
+                name: "KuroCat-v5.1.7-kylin-v10-arm64.deb".to_string(),
+                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-kylin-v10-arm64.deb".to_string(),
+                size: Some(3200000),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.7-kylin-v10-amd64.deb".to_string(),
+                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-kylin-v10-amd64.deb".to_string(),
+                size: Some(3200000),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.7-linux-arm64.deb".to_string(),
+                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-linux-arm64.deb".to_string(),
+                size: Some(3500000),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.7-linux-amd64.deb".to_string(),
+                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-linux-amd64.deb".to_string(),
+                size: Some(3500000),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.7-uos20-kylin-loongarch64.deb".to_string(),
+                browser_download_url: "https://kurocat.org/releases/v5.1.7/KuroCat-v5.1.7-uos20-kylin-loongarch64.deb".to_string(),
+                size: Some(3300000),
+                digest: None,
+            },
+        ];
+        assert_eq!(
+            select_asset(&assets, "linux-loongarch64-deb").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.7-uos20-kylin-loongarch64.deb")
+        );
+        assert_eq!(
+            select_asset(&assets, "linux-kylin-v10-deb-arm64").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.7-kylin-v10-arm64.deb")
+        );
+        assert_eq!(
+            select_asset(&assets, "linux-kylin-v10-deb-amd64").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.7-kylin-v10-amd64.deb")
+        );
+        assert_eq!(
+            select_asset(&assets, "linux-deb-arm64").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.7-linux-arm64.deb")
+        );
+        assert_eq!(
+            select_asset(&assets, "linux-deb-amd64").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.7-linux-amd64.deb")
+        );
+    }
+
+    #[test]
+    fn select_asset_distinguishes_win7_x64_and_x86() {
+        let assets = vec![
+            GhAsset {
+                name: "KuroCat-v5.1.3-win7-x64-portable.zip".to_string(),
+                browser_download_url: "https://kurocat.org/releases/v5.1.3/KuroCat-v5.1.3-win7-x64-portable.zip".to_string(),
+                size: Some(187971195),
+                digest: None,
+            },
+            GhAsset {
+                name: "KuroCat-v5.1.3-win7-x86-portable.zip".to_string(),
+                browser_download_url: "https://kurocat.org/releases/v5.1.3/KuroCat-v5.1.3-win7-x86-portable.zip".to_string(),
+                size: Some(170000000),
+                digest: None,
+            },
+        ];
+        assert_eq!(
+            select_asset(&assets, "windows-win7").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.3-win7-x64-portable.zip")
+        );
+        assert_eq!(
+            select_asset(&assets, "windows-win7-x86").map(|a| a.name.as_str()),
+            Some("KuroCat-v5.1.3-win7-x86-portable.zip")
+        );
     }
 
     #[test]
@@ -1136,6 +1472,50 @@ mod tests {
         assert_eq!(host2, "127.0.0.1");
         assert_eq!(port2, 8080);
         assert_eq!(path2, "/dl?v=1");
+    }
+
+    #[test]
+    fn background_check_interval_stays_within_jitter_bounds() {
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        let min_secs = BG_UPDATE_BASE_INTERVAL_SECS - BG_UPDATE_JITTER_SECS;
+        let max_secs = BG_UPDATE_BASE_INTERVAL_SECS + BG_UPDATE_JITTER_SECS;
+        let mut seen_distinct = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let secs = next_background_check_interval_secs(&mut seed);
+            assert!(
+                (min_secs..=max_secs).contains(&secs),
+                "interval {}s out of [{}s, {}s]",
+                secs,
+                min_secs,
+                max_secs
+            );
+            seen_distinct.insert(secs);
+        }
+        assert!(seen_distinct.len() > 16, "jitter should spread across range");
+    }
+
+    #[test]
+    fn background_update_notification_dedupes_same_version() {
+        let mut last = None;
+        assert!(should_notify_background_update(&mut last, "5.2.0"));
+        assert!(!should_notify_background_update(&mut last, "5.2.0"));
+        assert!(should_notify_background_update(&mut last, "5.2.1"));
+        assert!(!should_notify_background_update(&mut last, "5.2.1"));
+    }
+
+    #[test]
+    fn user_agent_and_first_run_url_are_formatted_cleanly() {
+        let ua = user_agent_value();
+        assert!(ua.starts_with(&format!("KuroCat/{} (", CURRENT_VERSION)));
+        assert!(ua.ends_with(')'));
+        assert_eq!(
+            build_mirror_latest_url(REPO_API_LATEST, false),
+            REPO_API_LATEST
+        );
+        assert_eq!(
+            build_mirror_latest_url(REPO_API_LATEST, true),
+            format!("{}?first=1", REPO_API_LATEST)
+        );
     }
 
     #[test]
