@@ -225,7 +225,7 @@ let settings: AppSettings = {
   liveCaptureEnabled: false,
   liveChromaColor: 'blue',
   liveHidePet: false,
-  renderMode: '3d',
+  renderMode: '2d',
   collarColor: 'none',
   catNameTags: {},
   headphoneMode: 'off',

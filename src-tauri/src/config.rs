@@ -292,13 +292,13 @@ pub fn normalize_live_chroma_color(raw: &str) -> String {
 }
 
 pub fn default_render_mode() -> String {
-    "3d".to_string()
+    "2d".to_string()
 }
 
 pub fn normalize_render_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "2d" => "2d".to_string(),
-        _ => "3d".to_string(),
+        "3d" => "3d".to_string(),
+        _ => "2d".to_string(),
     }
 }
 

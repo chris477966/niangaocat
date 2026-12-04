@@ -241,7 +241,7 @@ let currentSettings: ObsAppSettings = {
   keyboardOrientation: 'cat',
   tailKeyMode: 'smart',
   tailKeyIds: [...DEFAULT_TAIL_KEY_IDS],
-  renderMode: '3d',
+  renderMode: '2d',
   collarColor: 'none',
   catNameTags: {},
   headphoneMode: 'off',
