@@ -1,7 +1,7 @@
-import idleUrl from './assets/dafeiyu/notail_idle.png';
-import blinkUrl from './assets/dafeiyu/notail_blink.png';
-import shyUrl from './assets/dafeiyu/notail_shy.png';
-import happyUrl from './assets/dafeiyu/notail_happy2.png';
+import idleUrl from './assets/dafeiyu/notail_idle.webp';
+import blinkUrl from './assets/dafeiyu/notail_blink.webp';
+import shyUrl from './assets/dafeiyu/notail_shy.webp';
+import happyUrl from './assets/dafeiyu/notail_happy2.webp';
 
 export interface DaFeiYuLayout {
   logicalW: number;
@@ -12,6 +12,7 @@ export interface DaFeiYuLayout {
   kbTiltRad: number;
   mouseBtnX: number;
   mouseBtnY: number;
+  cursor: { x: number; y: number } | null;
   mouseNX: number;
   mouseLeft: boolean;
   mouseRight: boolean;
@@ -21,6 +22,66 @@ export interface DaFeiYuLayout {
   privacyMode: boolean;
   privacyTypingAt: number;
   is108: boolean;
+  keyboardLayout?: '65' | '98' | '108' | 'macbook';
+  peekAmount?: number;
+}
+
+export interface DaFeiYuFishingPose {
+  headTilt?: number;
+  eyeLookX?: number;
+  eyeLookY?: number;
+  happy?: boolean;
+  curious?: number;
+  cross?: number;
+  hopY?: number;
+  tailBoost?: number;
+}
+
+export interface DaFeiYuFishingMetrics {
+  charCenterX: number;
+  charBaseY: number;
+  headX: number;
+  headY: number;
+  crownX: number;
+  crownY: number;
+  headTilt: number;
+  leftShoulder: { x: number; y: number };
+  rightShoulder: { x: number; y: number };
+}
+
+function resolveBigFishLayoutMetrics(layout: DaFeiYuLayout) {
+  const id = layout.keyboardLayout ?? (layout.is108 ? '108' : '65');
+  if (id === '108') {
+    return {
+      charX: 268,
+      baseCharY: 366,
+      drawW: 268,
+      mouseShiftTyping: -88,
+      mouseShiftIdle: -125,
+      typingShiftAmp: 22,
+      maxMouseReach: 96,
+    };
+  }
+  if (id === '98') {
+    return {
+      charX: 232,
+      baseCharY: 365,
+      drawW: 265,
+      mouseShiftTyping: -64,
+      mouseShiftIdle: -84,
+      typingShiftAmp: 18,
+      maxMouseReach: 92,
+    };
+  }
+  return {
+    charX: 192,
+    baseCharY: 364,
+    drawW: 262,
+    mouseShiftTyping: -38,
+    mouseShiftIdle: -38,
+    typingShiftAmp: 13,
+    maxMouseReach: 88,
+  };
 }
 
 interface HandState {
@@ -58,7 +119,7 @@ interface FloatingParticle {
  * support, and adorable hands-covering-eyes password privacy mode.
  */
 export class DaFeiYuRenderer {
-  private sprites: Record<'idle' | 'blink' | 'shy' | 'happy', HTMLImageElement>;
+  private sprites: Record<'idle' | 'blink' | 'shy' | 'happy', HTMLImageElement> | null = null;
   private hairBangsCanvas: HTMLCanvasElement | null = null;
   private hairBangsAttempted = false;
 
@@ -111,6 +172,8 @@ export class DaFeiYuRenderer {
     relX: 84,
     relY: -36,
     activeWag: 0,
+    wagPhaseX: 0,
+    wagPhaseY: 0,
     slapAt: -10000,
     releaseAt: -10000,
     slapTargetX: 340,
@@ -124,17 +187,40 @@ export class DaFeiYuRenderer {
   private particles: FloatingParticle[] = [];
 
   constructor() {
-    const mk = (src: string) => {
-      const img = new Image();
-      img.src = src;
-      return img;
-    };
-    this.sprites = {
-      idle: mk(idleUrl),
-      blink: mk(blinkUrl),
-      shy: mk(shyUrl),
-      happy: mk(happyUrl),
-    };
+    // Sprites are lazy-loaded on first render so default cat skins never decode 4 PNGs into RAM.
+  }
+
+  private ensureSprites(): Record<'idle' | 'blink' | 'shy' | 'happy', HTMLImageElement> {
+    if (!this.sprites) {
+      const mk = (src: string) => {
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = src;
+        return img;
+      };
+      this.sprites = {
+        idle: mk(idleUrl),
+        blink: mk(blinkUrl),
+        shy: mk(shyUrl),
+        happy: mk(happyUrl),
+      };
+    }
+    return this.sprites;
+  }
+
+  public releaseSprites(): void {
+    if (this.sprites) {
+      for (const img of Object.values(this.sprites)) {
+        img.src = '';
+      }
+      this.sprites = null;
+    }
+    if (this.hairBangsCanvas) {
+      this.hairBangsCanvas.width = 0;
+      this.hairBangsCanvas.height = 0;
+      this.hairBangsCanvas = null;
+    }
+    this.hairBangsAttempted = false;
   }
 
   public onPrivacyModeChanged(active: boolean): void {
@@ -201,7 +287,8 @@ export class DaFeiYuRenderer {
     this.keyTimes.push(now);
     this.bodyBob = Math.min(1.1, this.bodyBob + 0.72);
 
-    const charX = layout.is108 ? 268 : 192;
+    const metrics = resolveBigFishLayoutMetrics(layout);
+    const charX = metrics.charX;
     const normX = Math.max(-1, Math.min(1, (pt.x - layout.kbCenterX) / (layout.kbWidth * 0.46)));
     const mouseBusy = layout.mouseLeft || layout.mouseRight || now - layout.mouseActiveAt < 900;
     const isLeftSide = pt.x < layout.kbCenterX - 2;
@@ -223,7 +310,7 @@ export class DaFeiYuRenderer {
       this.spawnParticles(pt.x, pt.y - 8, 3, true);
     } else if (mouseBusy) {
       // Simultaneous mouse + keyboard: left hand stays glued on mouse, right hand taps main keyboard!
-      const shiftBase = layout.is108 ? -88 : -38;
+      const shiftBase = metrics.mouseShiftTyping;
       const curCharX = charX + shiftBase;
       const comfortX = Math.max(curCharX - 10, Math.min(curCharX + 92, pt.x));
       const comfortY = Math.min(layout.kbCenterY + 6, pt.y);
@@ -235,7 +322,7 @@ export class DaFeiYuRenderer {
     } else {
       // Cozy two-handed typing with gentle micro-sway (±5.5°)
       this.bodyTiltTarget = normX * 0.095;
-      this.bodyShiftTarget = normX * (layout.is108 ? 22 : 13);
+      this.bodyShiftTarget = normX * metrics.typingShiftAmp;
       const comfortX =
         charX +
         this.bodyShiftTarget +
@@ -346,15 +433,24 @@ export class DaFeiYuRenderer {
       this.nextBlinkAt = now + 4500 + Math.random() * 2700;
     }
 
-    const charX = layout.is108 ? 268 : 192;
+    const metrics = resolveBigFishLayoutMetrics(layout);
+    const charX = metrics.charX;
     if (isHappy && Math.random() < 0.06) {
       this.spawnParticles(charX + this.bodyShiftX, 120, 1, false);
     } else if (!layout.privacyMode && this.moodTier === 2 && Math.random() < 0.025) {
       this.spawnParticles(charX + this.bodyShiftX, 124, 1, false);
     }
 
+    const peekAmt = Math.max(0, Math.min(1, layout.peekAmount ?? 0));
+    const isPeeking = peekAmt > 0.08;
+
     // 2) Body spring physics
-    if (layout.privacyMode) {
+    if (isPeeking) {
+      // Keep head cleanly anchored on the peek pivot (no off-center mouse-lean shift or typing dive)
+      this.bodyShiftTarget = 0;
+      this.bodyTiltTarget = Math.sin(now * 0.0026) * 0.025;
+      this.bodyDiveY *= Math.exp(-10 * dt);
+    } else if (layout.privacyMode) {
       this.bodyShiftTarget = 0;
       const shySway =
         Math.sin(now * 0.0042) * 0.032 +
@@ -362,7 +458,7 @@ export class DaFeiYuRenderer {
       this.bodyTiltTarget = shySway;
       this.bodyDiveY *= Math.exp(-9 * dt);
     } else if (mouseMode) {
-      const baseShift = layout.is108 ? -125 : -38;
+      const baseShift = metrics.mouseShiftIdle;
       this.bodyShiftTarget = baseShift + (layout.mouseNX - 0.5) * 12;
       this.bodyTiltTarget = -0.10;
       this.bodyDiveY += (8 - this.bodyDiveY) * (1 - Math.exp(-10 * dt));
@@ -382,54 +478,45 @@ export class DaFeiYuRenderer {
     this.bodyTiltVel += tiltAcc * dt;
     this.bodyTilt += this.bodyTiltVel * dt;
 
-    // 2a) Live2D eye gaze tracking toward active mouse click / keyboard key / whale-tail slap!
+    // 2a) Follow the pointer between glances at keys and tail slap targets.
     const lastClickTs = Math.max(this.lastMouseClickAt, layout.mouseClickAt || -10000);
     const activeMouseClick =
       !layout.privacyMode &&
       !isHappy &&
+      !isPeeking &&
       (layout.mouseLeft || layout.mouseRight || now - lastClickTs < 950);
     const activeKeyGaze =
       !layout.privacyMode &&
       !isHappy &&
+      !isPeeking &&
       (now - this.lastKeyGazeAt < 950 ||
         this.leftHand.heldVks.size > 0 ||
         this.rightHand.heldVks.size > 0 ||
         this.tail.heldVks.size > 0);
 
-    let gazeTx = 0;
-    let gazeTy = 0;
-    let hasActiveLookTarget = false;
-    let targetWX = 0;
-    let targetWY = 0;
-
-    if (activeMouseClick && (!activeKeyGaze || lastClickTs >= this.lastKeyGazeAt)) {
-      hasActiveLookTarget = true;
-      targetWX = layout.mouseBtnX;
-      targetWY = layout.mouseBtnY;
-    } else if (activeKeyGaze) {
-      hasActiveLookTarget = true;
-      targetWX = this.lastKeyPtX;
-      targetWY = this.lastKeyPtY;
-    } else if (mouseMode) {
-      hasActiveLookTarget = true;
-      targetWX = layout.mouseBtnX;
-      targetWY = layout.mouseBtnY;
+    let gazeTarget = !layout.privacyMode && !isHappy ? layout.cursor : null;
+    if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
+      gazeTarget = { x: this.lastKeyPtX, y: this.lastKeyPtY };
+    } else if (!gazeTarget && !isPeeking && (activeMouseClick || mouseMode)) {
+      gazeTarget = { x: layout.mouseBtnX, y: layout.mouseBtnY };
     }
 
-    if (hasActiveLookTarget) {
+    let gazeTx = 0;
+    let gazeTy = 0;
+    if (gazeTarget) {
       const g = this.computeGeom(now, layout);
       const eyeWorld = g.spritePointToWorld(0.49, 0.495);
-      const wdx = targetWX - eyeWorld.x;
-      const wdy = targetWY - eyeWorld.y;
+      const wdx = gazeTarget.x - eyeWorld.x;
+      const wdy = gazeTarget.y - eyeWorld.y;
       const c = Math.cos(-this.bodyTilt);
       const s = Math.sin(-this.bodyTilt);
       const localDx = wdx * c - wdy * s;
       const localDy = wdx * s + wdy * c;
       gazeTx = Math.max(-4.6, Math.min(4.6, localDx / 21));
-      gazeTy = Math.max(0.0, Math.min(4.3, localDy / 29));
+      gazeTy = Math.max(-4.3, Math.min(4.3, localDy / 29));
     }
 
-    const gazeRate = hasActiveLookTarget ? 24 : 8.5;
+    const gazeRate = gazeTarget ? 24 : 8.5;
     const gazeLerp = 1 - Math.exp(-gazeRate * dt);
     this.eyeGazeX += (gazeTx - this.eyeGazeX) * gazeLerp;
     this.eyeGazeY += (gazeTy - this.eyeGazeY) * gazeLerp;
@@ -444,10 +531,13 @@ export class DaFeiYuRenderer {
         : isTyping
           ? 0.0082
           : 0.0042;
-    const idleWag = Math.sin(now * wagSpeed) * (isHappy ? 0.34 : 0.16 + this.typingHeat * 0.16);
+    const wagRate = wagSpeed * 1000;
+    this.tail.wagPhaseX = (this.tail.wagPhaseX + dt * wagRate) % (Math.PI * 2);
+    this.tail.wagPhaseY = (this.tail.wagPhaseY + dt * wagRate * 1.15) % (Math.PI * 2);
+    const idleWag = Math.sin(this.tail.wagPhaseX) * (isHappy ? 0.34 : 0.16 + this.typingHeat * 0.16);
     const maxIdleOffX = Math.max(54, Math.min(86, layout.logicalW - 26 - tailRoot.x));
-    const idleOffX = maxIdleOffX + Math.sin(now * wagSpeed) * 9;
-    const idleOffY = -36 + Math.cos(now * wagSpeed * 1.15) * 7;
+    const idleOffX = maxIdleOffX + Math.sin(this.tail.wagPhaseX) * 9;
+    const idleOffY = -36 + Math.cos(this.tail.wagPhaseY) * 7;
 
     const tailAge = Math.max(0, now - this.tail.slapAt);
     const holdingSlap =
@@ -491,12 +581,13 @@ export class DaFeiYuRenderer {
   }
 
   private computeGeom(now: number, layout: DaFeiYuLayout) {
-    const charX = layout.is108 ? 268 : 192;
-    const baseCharY = layout.is108 ? 366 : 364;
+    const metrics = resolveBigFishLayoutMetrics(layout);
+    const charX = metrics.charX;
+    const baseCharY = metrics.baseCharY;
     const breath = Math.sin(now * 0.0034) * 2.2 + this.bodyBob * 3.8 + this.bodyDiveY;
     const charCenterX = charX + this.bodyShiftX;
     const charBaseY = baseCharY + breath;
-    const drawW = layout.is108 ? 268 : 262;
+    const drawW = metrics.drawW;
     const drawH = drawW * (278 / 224);
     const pivotOff = 48;
     const pivotY = charBaseY - pivotOff;
@@ -562,7 +653,7 @@ export class DaFeiYuRenderer {
       const out = document.createElement('canvas');
       out.width = cropW;
       out.height = cropH;
-      const octx = out.getContext('2d');
+      const octx = out.getContext('2d', { willReadFrequently: true }) ?? out.getContext('2d');
       if (!octx) return null;
       octx.putImageData(idata, 0, 0);
       this.hairBangsCanvas = out;
@@ -748,27 +839,41 @@ export class DaFeiYuRenderer {
   }
 
   /** Layer 1 (drawn BEFORE keyboard & mouse): waist-anchored whale tail + BigFish sprite + Live2D eyes + soft blush. */
-  public renderBody(ctx: CanvasRenderingContext2D, now: number, layout: DaFeiYuLayout): void {
+  public renderBody(
+    ctx: CanvasRenderingContext2D,
+    now: number,
+    layout: DaFeiYuLayout,
+    peekAmount = 0,
+  ): void {
     const g = this.computeGeom(now, layout);
     const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
     const isBlinking = now < this.blinkUntil;
+    const peekP = Math.max(0, Math.min(1, peekAmount));
 
     // Draw whale tail behind body sprite & keyboard so its root emerges naturally from her waist
     // and NEVER floats on top of the keyboard or detaches when shifting left for mouseMode (Fixes #11).
-    const tailRoot = g.spritePointToWorld(0.56, 0.785);
-    const tipX = tailRoot.x + this.tail.relX;
-    const tipY = tailRoot.y + this.tail.relY;
-    this.drawWhaleTail(
-      ctx,
-      tailRoot.x,
-      tailRoot.y,
-      tipX,
-      tipY,
-      this.tail.phase,
-      this.tail.activeWag,
-      layout.logicalW,
-      'back',
-    );
+    // Fade and hide smoothly while peeking from the screen edge so only her whale-hooded head shows.
+    if (peekP <= 0.35) {
+      const tailRoot = g.spritePointToWorld(0.56, 0.785);
+      const tipX = tailRoot.x + this.tail.relX;
+      const tipY = tailRoot.y + this.tail.relY;
+      ctx.save();
+      if (peekP > 0.05) {
+        ctx.globalAlpha *= Math.max(0, 1 - (peekP - 0.05) / 0.30);
+      }
+      this.drawWhaleTail(
+        ctx,
+        tailRoot.x,
+        tailRoot.y,
+        tipX,
+        tipY,
+        this.tail.phase,
+        this.tail.activeWag,
+        layout.logicalW,
+        'back',
+      );
+      ctx.restore();
+    }
 
     let exprKey: 'idle' | 'blink' | 'shy' | 'happy' = 'idle';
     if (layout.privacyMode) exprKey = 'blink';
@@ -776,12 +881,15 @@ export class DaFeiYuRenderer {
     else if (this.moodTier === 1) exprKey = 'shy';
     else if (isBlinking) exprKey = 'blink';
 
-    const img = this.sprites[exprKey] || this.sprites.idle;
+    const sprites = this.ensureSprites();
+    const img = sprites[exprKey] || sprites.idle;
     if (img && img.complete && img.naturalWidth > 0) {
       ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, layout.logicalW, layout.kbCenterY - layout.kbHeight * 0.36);
-      ctx.clip();
+      if (peekP < 0.05) {
+        ctx.beginPath();
+        ctx.rect(0, 0, layout.logicalW, layout.kbCenterY - layout.kbHeight * 0.36);
+        ctx.clip();
+      }
       ctx.translate(g.charCenterX, g.pivotY);
       ctx.rotate(this.bodyTilt);
       ctx.scale(1 + this.bodyBob * 0.022, 1 - this.bodyBob * 0.018);
@@ -792,7 +900,7 @@ export class DaFeiYuRenderer {
         ctx.save();
         ctx.translate(-g.drawW * 0.5, -g.drawH + g.pivotOff);
         ctx.scale(g.drawW / 224, g.drawH / 278);
-        this.renderLiveEyes(ctx, this.eyeGazeX, this.eyeGazeY, this.sprites.idle);
+        this.renderLiveEyes(ctx, this.eyeGazeX, this.eyeGazeY, sprites.idle);
         ctx.restore();
       }
 
@@ -936,7 +1044,7 @@ export class DaFeiYuRenderer {
     this.leftHand.squash *= Math.exp(-14 * dt);
     this.rightHand.squash *= Math.exp(-14 * dt);
 
-    const maxMouseReach = layout.is108 ? 96 : 88;
+    const maxMouseReach = resolveBigFishLayoutMetrics(layout).maxMouseReach;
     this.drawChubbyArm(
       ctx,
       shL.x,
@@ -1020,12 +1128,9 @@ export class DaFeiYuRenderer {
 
     if (layer === 'front' && slapPhase > 0.25) {
       ctx.save();
-      ctx.shadowColor = 'rgba(7, 16, 40, 0.45)';
-      ctx.shadowBlur = 10;
-      ctx.shadowOffsetY = 5;
-      ctx.fillStyle = 'rgba(20, 40, 88, 0.25)';
+      ctx.fillStyle = 'rgba(20, 40, 88, 0.22)';
       ctx.beginPath();
-      ctx.ellipse(tipX, tipY + 4, 20, 12, 0, 0, Math.PI * 2);
+      ctx.ellipse(tipX, tipY + 6, 22, 13, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
@@ -1246,5 +1351,362 @@ export class DaFeiYuRenderer {
     ctx.fill();
     ctx.restore();
     ctx.restore();
+  }
+
+  /**
+   * Draws two adorable 大肥鱼 chibi sailor hands wrapping flush around the vertical left/right
+   * screen edge cleanly above & below her peeking head (midY ± 72) so they never overlap her face.
+   */
+  public renderEdgePeekHands(
+    ctx: CanvasRenderingContext2D,
+    edgeX: number,
+    midY: number,
+    isLeft: boolean,
+    peekP: number,
+    now: number,
+  ): void {
+    const alpha = Math.max(0, Math.min(1, (peekP - 0.22) / 0.38));
+    if (alpha <= 0.001) return;
+
+    const dir = isLeft ? 1 : -1;
+    const slide = (1 - Math.min(1, peekP)) * 24;
+
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+
+    for (const side of [-1, 1] as const) {
+      const bob = Math.sin(now * 0.0032 + (side < 0 ? 0 : Math.PI)) * 1.4;
+      const py = midY + side * 72 + bob;
+      const anchorX = edgeX - dir * slide;
+
+      ctx.save();
+      ctx.translate(anchorX, py);
+      ctx.scale(dir, 1);
+
+      // Subtle soft shadow behind the gripping chibi hand & cuff
+      ctx.fillStyle = 'rgba(24, 26, 46, 0.14)';
+      ctx.beginPath();
+      ctx.ellipse(12.8, 2.2, 10.6, 8.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 1) Navy sailor sleeve stub emerging from behind the vertical screen border (x = -18 .. +5.2)
+      const sleeveGrad = ctx.createLinearGradient(-18, 0, 5.2, 0);
+      sleeveGrad.addColorStop(0, '#1f223b');
+      sleeveGrad.addColorStop(0.55, '#272b4b');
+      sleeveGrad.addColorStop(1, '#31365e');
+
+      ctx.fillStyle = sleeveGrad;
+      ctx.beginPath();
+      ctx.moveTo(-18, -9.4);
+      ctx.quadraticCurveTo(-4, -10.2, 5.2, -11.4);
+      ctx.lineTo(5.2, 11.4);
+      ctx.quadraticCurveTo(-4, 10.2, -18, 9.4);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#181a2e';
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-18, -9.4);
+      ctx.quadraticCurveTo(-4, -10.2, 5.2, -11.4);
+      ctx.moveTo(-18, 9.4);
+      ctx.quadraticCurveTo(-4, 10.2, 5.2, 11.4);
+      ctx.stroke();
+
+      // Subtle silver sailor cuff trim + tiny gold button right inside the border edge
+      ctx.strokeStyle = 'rgba(205, 212, 232, 0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(2.0, -9.4);
+      ctx.lineTo(2.0, 9.4);
+      ctx.stroke();
+      ctx.fillStyle = '#e7c67b';
+      ctx.beginPath();
+      ctx.arc(2.0, 0, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2) Scalloped white ruffled lace cuff flush along the border edge
+      ctx.fillStyle = '#f8f9fe';
+      ctx.strokeStyle = '#252844';
+      ctx.lineWidth = 1.8;
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.arc(6.6, i * 4.2, 4.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.ellipse(6.1, 0, 3.2, 9.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 3) Plump round peach chibi hand gripping inward onto the screen (x ≈ +6 .. +22)
+      ctx.fillStyle = '#fde7df';
+      ctx.strokeStyle = '#3d2c35';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.ellipse(14.0, 0, 8.2, 7.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Soft warm blush shade on the lower curve of the plump hand
+      ctx.fillStyle = 'rgba(235, 168, 158, 0.24)';
+      ctx.beginPath();
+      ctx.ellipse(14.8, 3.0, 5.2, 2.4, 0.12, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Glossy white highlight dot
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+      ctx.beginPath();
+      ctx.arc(12.0, -2.3, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  /** Returns the world-space crown anchor on her maid headdress during normal desk mode (for 1% Golden Crown). */
+  public getDesktopCrownAnchor(
+    now: number,
+    layout: DaFeiYuLayout,
+  ): { x: number; y: number; tilt: number } {
+    const g = this.computeGeom(now, layout);
+    const pt = g.spritePointToWorld(0.50, 0.165);
+    return { x: pt.x, y: pt.y, tilt: this.bodyTilt };
+  }
+
+  /** Steps DaFeiYu's blink, Live2D bobber gaze, gentle blush, and whale tail sway during 2D Fishing mode. */
+  public stepFishing(
+    dt: number,
+    now: number,
+    pose: DaFeiYuFishingPose | null,
+  ): void {
+    const safeDt = Math.max(0.001, Math.min(0.05, dt));
+    if (now >= this.nextBlinkAt) {
+      this.blinkUntil = now + 110 + Math.random() * 65;
+      this.nextBlinkAt = now + 3200 + Math.random() * 2800;
+    }
+
+    // Return keyboard-mode body shift/slap smoothly to neutral
+    this.bodyShiftX *= Math.exp(-12 * safeDt);
+    this.bodyShiftVel = 0;
+    this.bodyDiveY *= Math.exp(-12 * safeDt);
+    this.bodyBob *= Math.exp(-10 * safeDt);
+    this.tail.phase *= Math.exp(-14 * safeDt);
+    this.tail.squash *= Math.exp(-12 * safeDt);
+
+    const targetTilt = (pose?.headTilt ?? 0) * 0.65;
+    this.bodyTilt += (targetTilt - this.bodyTilt) * (1 - Math.exp(-12 * safeDt));
+
+    // Live2D sapphire eyes track the bobber/catch smoothly
+    const gazeTx = Math.max(-4.2, Math.min(4.2, (pose?.eyeLookX ?? 0.25) * 4.5));
+    const gazeTy = Math.max(-3.0, Math.min(4.2, (pose?.eyeLookY ?? 0.5) * 4.4));
+    const gLerp = 1 - Math.exp(-14 * safeDt);
+    this.eyeGazeX += (gazeTx - this.eyeGazeX) * gLerp;
+    this.eyeGazeY += (gazeTy - this.eyeGazeY) * gLerp;
+
+    // Gentle excited blush when catching or fighting a rare catch
+    const blushGoal = pose?.happy ? 0.72 : (pose?.curious ?? 0) > 0.4 || (pose?.cross ?? 0) > 0.35 ? 0.46 : 0.12;
+    this.blushLevel += (blushGoal - this.blushLevel) * (1 - Math.exp(-8 * safeDt));
+
+    // Incremental phase accumulation for ocean-blue whale tail wag behind the wooden pier
+    const wagRate = 3.6 + (pose?.tailBoost ?? 0) * 1.45 + (pose?.happy ? 4.8 : 0);
+    this.tail.wagPhaseX = (this.tail.wagPhaseX + safeDt * wagRate) % (Math.PI * 200);
+    this.tail.wagPhaseY = (this.tail.wagPhaseY + safeDt * wagRate * 1.12) % (Math.PI * 200);
+    this.tail.activeWag = Math.sin(this.tail.wagPhaseX) * (pose?.happy ? 0.32 : 0.18);
+  }
+
+  /** Computes DaFeiYu's standing-on-pier geometry for 2D Fishing mode. */
+  public computeFishingMetrics(
+    now: number,
+    layout: DaFeiYuLayout,
+    pose: DaFeiYuFishingPose | null,
+    centerX: number,
+    pierFootY: number,
+  ): DaFeiYuFishingMetrics & {
+    drawW: number;
+    drawH: number;
+    pivotY: number;
+    pivotOff: number;
+    spritePointToWorld: (nx: number, ny: number) => { x: number; y: number };
+  } {
+    const breath = Math.sin(now * 0.0034) * 1.6;
+    const hopY = pose?.hopY ?? 0;
+    const charCenterX = centerX;
+    const charBaseY = pierFootY + breath + hopY;
+    // Scale cleanly (~206×256) so her full maid outfit + shoes rest squarely on the wooden pier
+    // with generous headroom above her headdress for the 2D Straw Hat or 1% Golden Crown!
+    const drawW = 206;
+    const drawH = drawW * (278 / 224);
+    const pivotOff = 38;
+    const pivotY = charBaseY - pivotOff;
+    const tilt = this.bodyTilt;
+
+    const spritePointToWorld = (normX: number, normY: number) => {
+      const lx = (normX - 0.5) * drawW;
+      const ly = normY * drawH - drawH + pivotOff;
+      const c = Math.cos(tilt);
+      const s = Math.sin(tilt);
+      return {
+        x: charCenterX + lx * c - ly * s,
+        y: pivotY + lx * s + ly * c,
+      };
+    };
+
+    const headPt = spritePointToWorld(0.50, 0.48);
+    // Sit straw hat & 1% golden crown right atop her hair crown / frilly maid headband
+    const crownPt = spritePointToWorld(0.50, 0.175);
+    const leftShoulder = spritePointToWorld(0.39, 0.653);
+    const rightShoulder = spritePointToWorld(0.61, 0.653);
+
+    return {
+      charCenterX,
+      charBaseY,
+      headX: headPt.x,
+      headY: headPt.y,
+      crownX: crownPt.x,
+      crownY: crownPt.y,
+      headTilt: tilt,
+      leftShoulder,
+      rightShoulder,
+      drawW,
+      drawH,
+      pivotY,
+      pivotOff,
+      spritePointToWorld,
+    };
+  }
+
+  /** Renders DaFeiYu's whale tail + full maid body standing on the wooden pier during 2D Fishing mode. */
+  public renderFishingBody(
+    ctx: CanvasRenderingContext2D,
+    now: number,
+    layout: DaFeiYuLayout,
+    pose: DaFeiYuFishingPose | null,
+    centerX: number,
+    pierFootY: number,
+  ): DaFeiYuFishingMetrics {
+    const g = this.computeFishingMetrics(now, layout, pose, centerX, pierFootY);
+
+    // 1) Ocean-blue whale tail sweeping gently low beside her skirt along the pier edge
+    // (positioned clearly below the fishing rod & tip so tail fluke and rod never collide!)
+    const tailRoot = g.spritePointToWorld(0.57, 0.82);
+    const tailTipX = Math.min(layout.logicalW - 22, tailRoot.x + 74 + Math.sin(this.tail.wagPhaseX) * 8);
+    const tailTipY = tailRoot.y + 10 + Math.cos(this.tail.wagPhaseY) * 6;
+    this.drawWhaleTail(
+      ctx,
+      tailRoot.x,
+      tailRoot.y,
+      tailTipX,
+      tailTipY,
+      0,
+      this.tail.activeWag,
+      layout.logicalW,
+      'back',
+    );
+
+    // 2) Full unclipped maid sprite perched cozily on her nautical pier cushion!
+    const isBlinking = now < this.blinkUntil;
+    let exprKey: 'idle' | 'blink' | 'shy' | 'happy' = 'idle';
+    if (layout.privacyMode) exprKey = 'blink';
+    else if (pose?.happy) exprKey = 'happy';
+    else if ((pose?.cross ?? 0) > 0.7) exprKey = 'shy';
+    else if (isBlinking && !(pose?.curious && pose.curious > 0.5)) exprKey = 'blink';
+
+    const sprites = this.ensureSprites();
+    const img = sprites[exprKey] || sprites.idle;
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.save();
+      // Cozy sky-blue nautical cushion on the wooden pier right under her shoes/dress hem
+      ctx.fillStyle = 'rgba(20, 12, 6, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(g.charCenterX, pierFootY + 2, 48, 9.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      const cushGrad = ctx.createLinearGradient(g.charCenterX - 42, pierFootY - 8, g.charCenterX + 42, pierFootY + 6);
+      cushGrad.addColorStop(0, '#bae6fd');
+      cushGrad.addColorStop(0.5, '#e0f2fe');
+      cushGrad.addColorStop(1, '#7dd3fc');
+      ctx.fillStyle = cushGrad;
+      ctx.strokeStyle = '#1e3a5f';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.ellipse(g.charCenterX, pierFootY - 2, 44, 8.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Subtle contact shadow under her little black Mary-Jane shoes
+      ctx.fillStyle = 'rgba(28, 16, 40, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(g.charCenterX, pierFootY - 3, 28, 5.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.translate(g.charCenterX, g.pivotY);
+      ctx.rotate(g.headTilt);
+      ctx.drawImage(img, -g.drawW * 0.5, -g.drawH + g.pivotOff, g.drawW, g.drawH);
+
+      // Live2D moving sapphire eyes gazing toward the bobber when open
+      if (exprKey === 'idle') {
+        ctx.save();
+        ctx.translate(-g.drawW * 0.5, -g.drawH + g.pivotOff);
+        ctx.scale(g.drawW / 224, g.drawH / 278);
+        this.renderLiveEyes(ctx, this.eyeGazeX, this.eyeGazeY, sprites.idle);
+        ctx.restore();
+      }
+
+      // Soft watercolor cheek blush
+      if (this.blushLevel > 0.08) {
+        const cheeks = [
+          { x: (0.372 - 0.5) * g.drawW, y: 0.562 * g.drawH - g.drawH + g.pivotOff },
+          { x: (0.616 - 0.5) * g.drawW, y: 0.562 * g.drawH - g.drawH + g.pivotOff },
+        ];
+        for (const ch of cheeks) {
+          const rX = 9.5 + this.blushLevel * 3.8;
+          const rY = 5.2 + this.blushLevel * 1.8;
+          const grad = ctx.createRadialGradient(ch.x, ch.y, 1, ch.x, ch.y, rX);
+          grad.addColorStop(0, `rgba(255, 110, 148, ${(this.blushLevel * 0.44).toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(255, 140, 170, 0)');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.ellipse(ch.x, ch.y, rX, rY, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    if (layout.privacyMode) {
+      const eyeL = g.spritePointToWorld(0.390, 0.476);
+      const eyeR = g.spritePointToWorld(0.598, 0.476);
+      const shyBob = Math.sin(now * 0.008) * 1.4;
+      this.drawFishingArm(ctx, 'left', g.leftShoulder.x, g.leftShoulder.y, eyeL.x, eyeL.y + shyBob, 0);
+      this.drawFishingArm(ctx, 'right', g.rightShoulder.x, g.rightShoulder.y, eyeR.x, eyeR.y - shyBob, 0);
+    }
+
+    return g;
+  }
+
+  /** Draws DaFeiYu's authentic navy sailor-maid sleeve + lace cuff + round chibi hand for 2D Fishing. */
+  public drawFishingArm(
+    ctx: CanvasRenderingContext2D,
+    side: 'left' | 'right',
+    sx: number,
+    sy: number,
+    px: number,
+    py: number,
+    squash = 0,
+  ): void {
+    // Soft moonlit rim behind navy sleeve so her arms pop cleanly against her dark navy maid dress
+    ctx.save();
+    ctx.strokeStyle = 'rgba(186, 224, 255, 0.34)';
+    ctx.lineWidth = 22;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(px, py);
+    ctx.stroke();
+    ctx.restore();
+    this.drawChubbyArm(ctx, sx, sy, px, py, side, squash, 88);
   }
 }
