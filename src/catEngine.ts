@@ -1,3 +1,4 @@
+import { sampleSleepLieDown2D, sleepSpineOffset2D, SleepPoseChoice, transformSleepPoint2D } from './sleepLieDown2d';
 import { Handover2D, canHandover2D } from './handover2d';
 import {
   KEYBOARD_LAYOUTS,
@@ -1342,12 +1343,16 @@ export class KuroCatEngine {
     const chinC = rotHead(wShift * 0.75, 41);
     const headC = rotHead(0, -14);
     const torsoC = this.spinePoint(0.72, breath);
+    const world = (x: number, y: number) => transformSleepPoint2D(
+      this.sleepLiePose, x, y, this.catCenterX, this.catBaseY, this.catHeight);
+    const zone = (pt: Vec2, rx: number, ry: number) => {
+      const c = Math.cos(this.sleepLiePose.roll), s = Math.sin(this.sleepLiePose.roll);
+      return { ...world(pt.x, pt.y), rx: Math.hypot(rx*c, ry*s), ry: Math.hypot(rx*s, ry*c) };
+    };
     return {
-      nose: { x: noseC.x, y: noseC.y, rx: 34, ry: 28 },
-      chin: { x: chinC.x, y: chinC.y, rx: 35, ry: 19 },
-      head: { x: headC.x, y: headC.y, rx: 58, ry: 38 },
-      body: { x: torsoC.x, y: torsoC.y, rx: 68, ry: 56 },
-      tailPts: this.liveTailCurvePts,
+      nose: zone(noseC, 34, 28), chin: zone(chinC, 35, 19),
+      head: zone(headC, 58, 38), body: zone(torsoC, 68, 56),
+      tailPts: this.liveTailCurvePts.map(pt => world(pt.x, pt.y)),
     };
   }
 
@@ -2128,6 +2133,8 @@ export class KuroCatEngine {
   private lastInputAt = performance.now();
   private asleep = false;
   private sleepAmount = 0;
+  private readonly sleepPoseChoice = new SleepPoseChoice();
+  private sleepLiePose = sampleSleepLieDown2D(0);
   private breathPhase = 0;
   private tailDriftPhase = 0;
   private wakeAt = -10000;
@@ -3265,7 +3272,8 @@ export class KuroCatEngine {
     const leanDropY = Math.abs(this.spineLean) * 6 * shearCurve;
     return {
       x: this.catCenterX + leanX,
-      y: this.catTopY + t * this.catHeight + hunchY + leanDropY,
+      y: this.catTopY + t * this.catHeight + hunchY + leanDropY +
+        sleepSpineOffset2D(this.sleepLiePose, t, this.catHeight),
     };
   }
 
@@ -4194,6 +4202,7 @@ export class KuroCatEngine {
     const wantSleep = isCatMode && this.asleep && !this.privacyMode && !scruffWanted ? 1 : 0;
     this.sleepAmount += (wantSleep - this.sleepAmount) * (1 - Math.exp(-(wantSleep ? 1.5 : 6.5) * dt));
     if (this.sleepAmount < 0.002 && !wantSleep) this.sleepAmount = 0;
+    this.sleepLiePose = sampleSleepLieDown2D(this.sleepAmount, this.sleepPoseChoice.update(Boolean(wantSleep)));
 
     // Phase-integrated breath & tail drift oscillators: varying frequency smoothly NEVER chirps or jitters after long uptime!
     const breathFreq = 2.1 - this.sleepAmount * 0.95;
@@ -4802,12 +4811,13 @@ export class KuroCatEngine {
     if (isCatMode && this.sleepAmount > 0.68 && !approachingZeroFps && now >= this.nextZAt) {
       this.nextZAt = now + 1350;
       const headPt = this.spinePoint(0.18, 0);
+      const c = Math.cos(this.sleepLiePose.roll), s = Math.sin(this.sleepLiePose.roll);
       this.fxParticles.push({
         kind: 'z',
-        x: headPt.x + 42,
-        y: headPt.y - 18,
-        vx: 9,
-        vy: -24,
+        x: headPt.x + c * 42 - s * 18,
+        y: headPt.y - s * 42 - c * 18,
+        vx: c * 9 - s * 24,
+        vy: -s * 9 - c * 24,
         size: 13,
         createdAt: now,
         lifetime: 2400,
@@ -5494,6 +5504,11 @@ export class KuroCatEngine {
 
     let outgoingActor = false;
     const drawActor = () => {
+      ctx.save();
+      const lie = this.sleepLiePose;
+      ctx.translate(this.catCenterX + this.catHeight * lie.shiftX, this.catBaseY + this.catHeight * lie.shiftY);
+      ctx.rotate(lie.roll);
+      ctx.translate(-this.catCenterX, -this.catBaseY);
       // Apply Edge-Peek transform to cat + paws + FX so ONLY the cat head & gripping paws peek cleanly from the screen border!
       ctx.save();
       if (fishingRc && fishingRc.catShiftY !== 0) {
@@ -5572,6 +5587,7 @@ export class KuroCatEngine {
         }
         this.drawCatAliveFx(ctx, performance.now(), breath);
       }
+      ctx.restore();
       ctx.restore();
 
     };
@@ -5771,6 +5787,7 @@ export class KuroCatEngine {
         const alpha = Math.min(1, u / 0.16) * Math.max(0, Math.min(1, (1 - u) / 0.25));
         ctx.globalAlpha = alpha;
         ctx.translate(fx.x + swayX, fx.y);
+        ctx.rotate(-this.sleepLiePose.roll);
         ctx.scale(sc, sc);
         ctx.font = '800 18px "Comic Sans MS", "Segoe UI", system-ui, sans-serif';
         ctx.textAlign = 'center';
@@ -8605,6 +8622,48 @@ export class KuroCatEngine {
   }
 
   private drawPaw(ctx: CanvasRenderingContext2D, paw: PawState, breath: number): void {
+    const tuck = this.sleepLiePose.pawTuck;
+    if (tuck > 0.005 && !this.privacyMode && !this.fishing2dHook) {
+      const sign = paw.side === 'left' ? -1 : 1;
+      const sh = this.getLiveShoulder(paw, breath);
+      const base = this.spinePoint(1, breath);
+      const px = paw.pos.x * (1 - tuck) + (base.x + sign * 24) * tuck;
+      const py = paw.pos.y * (1 - tuck) + (base.y + 3 - 128 * this.sleepLiePose.forelegStretch) * tuck;
+      const elbowX = sh.x + sign * 7 * tuck;
+      const elbowY = sh.y + (py - sh.y) * (0.55 + 0.35 * tuck);
+      const fur = this.customSkin?.armColor ?? (this.catBreed === 'ragdoll' ? '#f9f6ef' : '#141314');
+      const pawColor = this.customSkin?.pawColor ?? fur;
+      const outline = this.customSkin?.pawOutlineColor ?? this.customSkin?.outlineColor ??
+        (this.catBreed === 'ragdoll' ? '#5d5148' : '#141314');
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sh.x, sh.y + 4);
+      ctx.quadraticCurveTo(elbowX, elbowY, px, py);
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 20;
+      ctx.stroke();
+      ctx.strokeStyle = fur;
+      ctx.lineWidth = 17;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(px, py, 13.5, 8.5, -sign * 0.08 * tuck, 0, Math.PI * 2);
+      ctx.fillStyle = pawColor;
+      ctx.fill();
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+      ctx.globalAlpha = 0.35;
+      for (const dx of [-4, 3]) {
+        ctx.beginPath();
+        ctx.moveTo(px + dx, py + 3);
+        ctx.lineTo(px + dx + 1, py + 7);
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
     // 1) Seated idle vertical front legs (EXACT 4 clean lines of ORIG 0.3s!) OR planted diagonal supporting leg (ORIG 2.2s!)
     if (paw.idleWeight > 0.05) {
       ctx.save();
