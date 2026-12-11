@@ -1913,10 +1913,64 @@ pub fn extract_tray_click_anchor_points(rect: &tauri::Rect) -> Option<(i32, i32)
     Some((mouse.x.round() as i32, mouse.y.round() as i32))
 }
 
+fn side_menu_frame_on_main(
+    app: &AppHandle,
+    mtm: MainThreadMarker,
+    visual_bounds: Option<(f64, f64)>,
+) -> Option<NSRect> {
+    use crate::side_panel::{Rect, screen_for_pet, menu_frame};
+    let main = app.get_webview_window("main")?;
+    let mut pet = with_native_window(&main, |_, native| native.frame())?;
+    let ins = crate::bubble_headroom::sanitize_log_insets_for_window(
+        crate::bubble_headroom::insets_log(app), pet.size.width, pet.size.height);
+    pet.origin.x += ins.left;
+    pet.size.width -= ins.left + ins.right;
+    pet.size.height -= ins.top; // AppKit is Y-up: top apron leaves the bottom origin intact.
+    pet.size.width = crate::handover_stage::hit_width(app, 1.0, pet.size.width);
+    if let Some((left, right)) = visual_bounds {
+        if left.is_finite() && right.is_finite() && right > left + 20.0 {
+            let min_w = 120_f64.min(pet.size.width);
+            let l = left.clamp(0.0, (pet.size.width - min_w).max(0.0));
+            let r = right.clamp(l + min_w, pet.size.width);
+            pet.origin.x += l;
+            pet.size.width = r - l;
+        }
+    } else if app.state::<AppState>().fishing_active.load(Ordering::Relaxed) {
+        pet.size.width = (pet.size.width * 0.64).max(120.0).min(pet.size.width);
+    }
+    let as_rect = |r: NSRect| Rect { x:r.origin.x, y:r.origin.y, w:r.size.width, h:r.size.height };
+    let screens = NSScreen::screens(mtm);
+    let full: Vec<_> = screens.iter().map(|s| as_rect(s.frame())).collect();
+    let i = screen_for_pet(as_rect(pet), &full)?;
+    let visible = screens.iter().nth(i)?.visibleFrame();
+    let r = menu_frame(as_rect(pet), as_rect(visible));
+    Some(NSRect::new(NSPoint::new(r.x,r.y),NSSize::new(r.w,r.h)))
+}
+
+/// Read creation dimensions using the same AppKit space as final presentation.
+pub fn side_menu_size(app: &AppHandle, visual_bounds: Option<(f64,f64)>) -> Option<(f64,f64)> {
+    let handle = app.clone();
+    run_on_main_sync(app, move |mtm| side_menu_frame_on_main(&handle, mtm, visual_bounds)
+        .map(|r| (r.size.width,r.size.height)))?
+}
+
+/// Reposition visible side panels atomically; never feed mixed-DPI physical global origins to tao.
+pub fn position_side_panel(app: &AppHandle, window: &WebviewWindow) {
+    let win = window.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = with_native_window(&win, |mtm,native| {
+            if let Some(frame)=side_menu_frame_on_main(win.app_handle(),mtm,None) {
+                native.setFrame_display(frame,true);
+            }
+        });
+    });
+}
+
 pub fn present_menu_window(
     app: &AppHandle,
     window: &WebviewWindow,
     tray_anchor_pt: Option<(i32, i32)>,
+    visual_bounds: Option<(f64, f64)>,
 ) {
     let win_clone = window.clone();
     let _ = app.run_on_main_thread(move || {
@@ -1951,6 +2005,11 @@ pub fn present_menu_window(
                         NSRect::new(NSPoint::new(ox, oy), NSSize::new(mw, mh)),
                         true,
                     );
+                }
+            }
+            if tray_anchor_pt.is_none() {
+                if let Some(frame) = side_menu_frame_on_main(app, mtm, visual_bounds) {
+                    native.setFrame_display(frame, true);
                 }
             }
             activate_menu_native(app, mtm, native);

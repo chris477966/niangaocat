@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod side_panel;
 mod activity_stats;
 mod bubble_headroom;
 mod cats;
@@ -2322,6 +2323,13 @@ fn side_menu_geometry(
     app: &AppHandle,
     visual_bounds: Option<VisualHorizontalBounds>,
 ) -> Option<(i32, i32, f64, f64, u32, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        let (w,h)=macos_window::side_menu_size(app,visual_bounds.map(|v|(v.left,v.right)))?;
+        Some((0,0,w,h,0,0))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     let (mut pet_rect, work_area, sf) = current_pet_rect_and_monitor(app)?;
     if let Some(vb) = visual_bounds {
         if vb.left.is_finite() && vb.right.is_finite() && vb.right > vb.left + 20.0 {
@@ -2354,6 +2362,7 @@ fn side_menu_geometry(
         mw.max(1) as u32,
         mh.max(1) as u32,
     ))
+    }
 }
 
 /// Computes the AppKit Y-up logical-point frame `(ox, oy, mw, mh)` for the floating menu
@@ -2513,6 +2522,9 @@ fn reposition_context_menu_if_open(app: &AppHandle) {
     if !tray_anchored {
         if let Some(menu_win) = app.get_webview_window("menu") {
             if menu_win.is_visible().unwrap_or(false) {
+                #[cfg(target_os = "macos")]
+                macos_window::position_side_panel(app, &menu_win);
+                #[cfg(not(target_os = "macos"))]
                 if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app, None) {
                     let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
                     let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
@@ -2522,6 +2534,9 @@ fn reposition_context_menu_if_open(app: &AppHandle) {
     }
     if let Some(w_win) = app.get_webview_window("wardrobe") {
         if w_win.is_visible().unwrap_or(false) {
+            #[cfg(target_os = "macos")]
+            macos_window::position_side_panel(app, &w_win);
+            #[cfg(not(target_os = "macos"))]
             if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app, None) {
                 let _ = w_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
                 let _ = w_win.set_position(PhysicalPosition::new(mx, my));
@@ -2822,11 +2837,7 @@ async fn open_context_menu_with_anchor(
 
     #[cfg(target_os = "macos")]
     {
-        if tray_anchor.is_none() {
-            let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
-            let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
-        }
-        macos_window::present_menu_window(&app, &menu_win, tray_anchor);
+        macos_window::present_menu_window(&app, &menu_win, tray_anchor, visual_bounds.map(|v|(v.left,v.right)));
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -3058,9 +3069,7 @@ async fn open_wardrobe_window(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = w_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
-        let _ = w_win.set_position(PhysicalPosition::new(mx, my));
-        macos_window::present_menu_window(&app, &w_win, None);
+        macos_window::present_menu_window(&app, &w_win, None, visual_bounds.map(|v|(v.left,v.right)));
     }
     #[cfg(not(target_os = "macos"))]
     {
