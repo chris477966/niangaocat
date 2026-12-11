@@ -25,6 +25,8 @@ export default defineConfig({
         main: path.resolve(repoRoot, 'index.html'),
         menu: path.resolve(repoRoot, 'menu.html'),
         obs: path.resolve(repoRoot, 'obs.html'),
+        wardrobe: path.resolve(repoRoot, 'wardrobe.html'),
+        skillHost: path.resolve(repoRoot, 'skill-host.html'),
       },
     },
   },

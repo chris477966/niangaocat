@@ -22,6 +22,7 @@ jobs:
           workspaces: './src-tauri -> target'
       - run: npm ci
       - run: node --experimental-strip-types --test tests/*.test.mjs
+      - run: node --experimental-strip-types --test scripts/test-v520-features.mjs scripts/test-cat2d-math.mjs scripts/test-handover-stage.mjs scripts/test-agent-companion-label.mjs scripts/test-name-tag-3d.mjs scripts/test-fishing-modes.mjs
       - run: npm run build
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - run: bash -n scripts/sign-macos-app.sh scripts/macos-codesign.sh
