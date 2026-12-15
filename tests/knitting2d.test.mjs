@@ -42,3 +42,22 @@ test('restoring canonical progress keeps unlock sticky and explicit Sleep bypass
   assert.equal(k.step(.1,90000,true),null);
   k.step(.1,0,true); assert.equal(k.step(.1,18000,true),'start');
 });
+
+test('dismissed completion stays closed across stale snapshots and later idle sessions', async () => {
+  const { mergeKnittingPersisted } = await import('../src/knittingState.ts');
+  const k = new Knitting2D();
+  k.setState({ ...DEFAULT_KNITTING_PERSISTED, totalSeconds: KNITTING_TARGET_SECONDS - .05 });
+  k.step(0, 18000, true);
+  assert.equal(k.step(.1, 18100, true), 'unlocked');
+  const stale = k.snapshot();
+  assert.equal(stale.santaHatBubbleDismissed, false);
+  const closed = mergeKnittingPersisted(stale, { santaHatBubbleDismissed: true });
+  k.setState(closed);
+  assert.equal(mergeKnittingPersisted(closed, stale).santaHatBubbleDismissed, true);
+  k.step(0, 0, true);
+  assert.equal(k.step(0, 18000, true), 'start');
+  for (let i = 0; i < 20; i++) k.step(.1, 19000, true);
+  assert.equal(k.snapshot().santaHatBubbleDismissed, true);
+  assert.equal(k.snapshot().wearSantaHat, true);
+  assert.ok(k.snapshot().totalSeconds > stale.totalSeconds);
+});

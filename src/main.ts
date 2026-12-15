@@ -657,6 +657,7 @@ function dismissSantaHatBubble(): void {
     return;
   }
   knittingPersisted = { ...knittingPersisted, santaHatBubbleDismissed: true };
+  engine?.setKnittingState(knittingPersisted);
   engine3d?.setKnittingState({ santaHatBubbleDismissed: true });
   persistKnittingState(true);
   syncSantaHatBubbleUI();
@@ -3036,7 +3037,7 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
       created.onTreatUpdate = (st) => handleTreatEngineUpdate('2d', st);
       created.setKnittingState(knittingPersisted);
       created.onKnittingChange = (snap, reason) => {
-        knittingPersisted = normalizeKnittingPersisted(snap);
+        knittingPersisted = mergeKnittingPersisted(knittingPersisted, snap);
         if (snap.wearSantaHat && fishingSnapshot.wearCrown) {
           fishingSnapshot.wearCrown = false;
           created.setCrownVisible(false);
